@@ -4,7 +4,7 @@
 # Standard
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import lcm
 from typing import Any, Callable, Protocol, cast
 import os
@@ -32,6 +32,7 @@ from lmcache.v1.common.custom_types import (
     RegisterEngineDrivenContextResponse,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.common.kv_format.types import DiscoverableKVCache
 from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
@@ -182,7 +183,7 @@ class IPCEvent(Protocol):
 
 
 @dataclass
-class _GroupState:
+class GroupState:
     """Worker-side per-LMCache-group transfer state (multi-group registration).
 
     Attributes:
@@ -200,6 +201,8 @@ class _GroupState:
         window_chunks: Trailing chunks this group needs for a cache hit
             (``-1`` = full attention). A retrieve returns only these chunks
             for the group, mirroring the server's prefetch window.
+        layer_indices: Indices of the same layers in the normalized KV list
+            (``EngineDrivenGroups.normalized_kv``).
     """
 
     layer_names: list[str]
@@ -208,6 +211,7 @@ class _GroupState:
     blocks_per_window: int
     layout_desc: MemoryLayoutDesc
     window_chunks: int = -1
+    layer_indices: list[int] = field(default_factory=list)
 
 
 # Allocates ``count`` CPU gather targets of one shape and dtype.
@@ -255,6 +259,154 @@ def _get_kv_device(kv_caches: dict[str, torch.Tensor]) -> torch.device:
     if not kv_caches:
         raise ValueError("Transfer requires at least one KV cache")
     return get_device(next(iter(kv_caches.values())))
+
+
+@dataclass
+class EngineDrivenGroups:
+    """The LMCache groups of an engine-driven worker, from its KV caches.
+
+    Attributes:
+        chunk_tokens: Tokens in one LMCache chunk. Each group's block size
+            divides it.
+        layouts: The registration layout of each group, in group order.
+        states: The worker-side state of each group, in group order.
+        normalized_kv: The normalized KV tensors, indexed by layer.
+            ``GroupState.layer_indices`` index this list.
+    """
+
+    chunk_tokens: int
+    layouts: list[GroupLayout]
+    states: list["GroupState"]
+    normalized_kv: DiscoverableKVCache
+
+
+def resolve_engine_driven_groups(
+    kv_caches: dict[str, torch.Tensor],
+    engine_group_infos: Sequence[EngineGroupInfo],
+    engine_type: EngineType,
+    *,
+    layout_hints: LayoutHints | None,
+    block_size: int,
+    blocks_in_chunk: int,
+    lmcache_chunk_tokens: int | None,
+) -> EngineDrivenGroups:
+    """Partition the KV caches of a worker into LMCache groups.
+
+    The built-in engine-driven context registers with the result. A device
+    plugin that moves the blocks with its own transport uses the same
+    result, so its groups, windows and chunk layouts match LMCache's.
+
+    Args:
+        kv_caches: Worker KV cache tensors keyed by layer name.
+        engine_group_infos: LMCache-owned engine KV cache group metadata.
+        engine_type: Serving engine that produced the caches.
+        layout_hints: Optional inference-engine-provided layout hints.
+        block_size: The detected engine block size.
+        blocks_in_chunk: Number of engine blocks per LMCache chunk.
+        lmcache_chunk_tokens: Tokens in one LMCache chunk, or None to derive
+            it from ``blocks_in_chunk`` and this worker's groups.
+
+    Returns:
+        The groups.
+
+    Raises:
+        ValueError: If the chunk is not a positive multiple of the block
+            size of each group.
+    """
+    group_layouts: list[GroupLayout] = []
+    group_states: list[GroupState] = []
+    # One LMCache chunk must cover a whole number of blocks of EVERY
+    # group. Prefer the chunk size the adapter knows: blocks_in_chunk
+    # is counted in the engine's global block size, and a pipeline
+    # stage that does not hold the group with the largest block would
+    # otherwise reconstruct a smaller chunk from its own groups' lcm
+    # (0 = unreported, treated as the detected engine block size).
+    local_lcm = lcm(
+        *(group.tokens_per_block or block_size for group in engine_group_infos)
+    )
+    if lmcache_chunk_tokens is None:
+        chunk_tokens = blocks_in_chunk * local_lcm
+    else:
+        if lmcache_chunk_tokens <= 0 or lmcache_chunk_tokens % local_lcm:
+            raise ValueError(
+                f"LMCache chunk of {lmcache_chunk_tokens} tokens is not "
+                "a positive multiple of this worker's group block "
+                f"sizes (lcm {local_lcm})"
+            )
+        chunk_tokens = lmcache_chunk_tokens
+    layer_names = list(kv_caches)
+    normalized_kv, per_layer_formats = normalize_and_discover_per_layer_formats(
+        list(kv_caches.values()),
+        [group.layer_indices for group in engine_group_infos],
+        engine_type,
+        layout_hints=layout_hints,
+    )
+    # The manager rejects a chunk/window that is not a whole multiple
+    # of some group's block size, so no divisibility checks here.
+    manager = KVLayerGroupsManager(
+        normalized_kv,
+        per_layer_formats,
+        engine_group_infos,
+        lmcache_tokens_per_chunk=chunk_tokens,
+    )
+    for gid in range(manager.num_kernel_groups):
+        kernel_group = manager.kernel_groups[gid]
+        assert kernel_group.engine_kv_format is not None
+        tokens_per_block = kernel_group.tokens_per_block or kernel_group.slots_per_block
+        # Sliding-window groups store only the trailing window of each
+        # chunk; for full attention the window is the whole chunk and
+        # everything below collapses to full-coverage behaviour.
+        window_tokens = manager.get_subchunk_sw_size_tokens(gid)
+        window_slots = kernel_group.calculate_slots(window_tokens)
+        # Trailing chunks this group needs for a hit; the server sizes
+        # lookup/prefetch and the retrieve by it (-1 = full prefix).
+        window_chunks = manager.get_kernel_group_window_chunks(gid)
+        group_dtype_str = str(kernel_group.dtype).removeprefix("torch.")
+        group_shape = (
+            torch.Size(
+                [
+                    kernel_group.num_layers,
+                    window_slots,
+                    kernel_group.hidden_dim_size,
+                ]
+            )
+            if kernel_group.shape_desc.kv_size == 1
+            else torch.Size(
+                [
+                    2,
+                    kernel_group.num_layers,
+                    window_slots,
+                    kernel_group.hidden_dim_size,
+                ]
+            )
+        )
+        group_layouts.append(
+            GroupLayout(
+                num_layers=kernel_group.num_layers,
+                hidden_dim_size=kernel_group.hidden_dim_size,
+                dtype_str=group_dtype_str,
+                tokens_per_block=tokens_per_block,
+                window_tokens=window_tokens,
+                kv_size=kernel_group.shape_desc.kv_size,
+                window_chunks=max(window_chunks, 0),
+                recurrent=kernel_group.recurrent_state,
+                num_physical_slots=window_slots,
+            )
+        )
+        group_states.append(
+            GroupState(
+                layer_names=[layer_names[i] for i in kernel_group.layer_indices],
+                layer_indices=list(kernel_group.layer_indices),
+                engine_kv_format=kernel_group.engine_kv_format,
+                blocks_in_chunk=chunk_tokens // tokens_per_block,
+                blocks_per_window=window_tokens // tokens_per_block,
+                layout_desc=MemoryLayoutDesc(
+                    shapes=[group_shape], dtypes=[kernel_group.dtype]
+                ),
+                window_chunks=window_chunks,
+            )
+        )
+    return EngineDrivenGroups(chunk_tokens, group_layouts, group_states, normalized_kv)
 
 
 class TransferContext(ABC):
@@ -958,108 +1110,26 @@ class EngineDrivenTransferContext(TransferContext):
         use_mla_flag = kv_size == 1
 
         group_layouts: list[GroupLayout] = []
-        group_states: list[_GroupState] = []
+        group_states: list[GroupState] = []
         if len(engine_group_infos) > 1 or (
             engine_group_infos and engine_group_infos[0].tokens_per_block > block_size
         ):
-            # One LMCache chunk must cover a whole number of blocks of EVERY
-            # group. Prefer the chunk size the adapter knows: blocks_in_chunk
-            # is counted in the engine's global block size, and a pipeline
-            # stage that does not hold the group with the largest block would
-            # otherwise reconstruct a smaller chunk from its own groups' lcm
-            # (0 = unreported, treated as the detected engine block size).
-            local_lcm = lcm(
-                *(group.tokens_per_block or block_size for group in engine_group_infos)
-            )
-            if lmcache_chunk_tokens is None:
-                chunk_tokens = blocks_in_chunk * local_lcm
-            else:
-                if lmcache_chunk_tokens <= 0 or lmcache_chunk_tokens % local_lcm:
-                    raise ValueError(
-                        f"LMCache chunk of {lmcache_chunk_tokens} tokens is not "
-                        "a positive multiple of this worker's group block "
-                        f"sizes (lcm {local_lcm})"
-                    )
-                chunk_tokens = lmcache_chunk_tokens
-            layer_names = list(kv_caches)
-            normalized_kv, per_layer_formats = normalize_and_discover_per_layer_formats(
-                list(kv_caches.values()),
-                [group.layer_indices for group in engine_group_infos],
+            groups = resolve_engine_driven_groups(
+                kv_caches,
+                engine_group_infos,
                 engine_type,
                 layout_hints=layout_hints,
+                block_size=block_size,
+                blocks_in_chunk=blocks_in_chunk,
+                lmcache_chunk_tokens=lmcache_chunk_tokens,
             )
-            # The manager rejects a chunk/window that is not a whole multiple
-            # of some group's block size, so no divisibility checks here.
-            manager = KVLayerGroupsManager(
-                normalized_kv,
-                per_layer_formats,
-                engine_group_infos,
-                lmcache_tokens_per_chunk=chunk_tokens,
-            )
-            for gid in range(manager.num_kernel_groups):
-                kernel_group = manager.kernel_groups[gid]
-                assert kernel_group.engine_kv_format is not None
-                tokens_per_block = (
-                    kernel_group.tokens_per_block or kernel_group.slots_per_block
-                )
-                # Sliding-window groups store only the trailing window of each
-                # chunk; for full attention the window is the whole chunk and
-                # everything below collapses to full-coverage behaviour.
-                window_tokens = manager.get_subchunk_sw_size_tokens(gid)
-                window_slots = kernel_group.calculate_slots(window_tokens)
-                # Trailing chunks this group needs for a hit; the server sizes
-                # lookup/prefetch and the retrieve by it (-1 = full prefix).
-                window_chunks = manager.get_kernel_group_window_chunks(gid)
-                group_dtype_str = str(kernel_group.dtype).removeprefix("torch.")
-                group_shape = (
-                    torch.Size(
-                        [
-                            kernel_group.num_layers,
-                            window_slots,
-                            kernel_group.hidden_dim_size,
-                        ]
-                    )
-                    if kernel_group.shape_desc.kv_size == 1
-                    else torch.Size(
-                        [
-                            2,
-                            kernel_group.num_layers,
-                            window_slots,
-                            kernel_group.hidden_dim_size,
-                        ]
-                    )
-                )
-                group_layouts.append(
-                    GroupLayout(
-                        num_layers=kernel_group.num_layers,
-                        hidden_dim_size=kernel_group.hidden_dim_size,
-                        dtype_str=group_dtype_str,
-                        tokens_per_block=tokens_per_block,
-                        window_tokens=window_tokens,
-                        kv_size=kernel_group.shape_desc.kv_size,
-                        window_chunks=max(window_chunks, 0),
-                        recurrent=kernel_group.recurrent_state,
-                        num_physical_slots=window_slots,
-                    )
-                )
-                group_states.append(
-                    _GroupState(
-                        layer_names=[
-                            layer_names[i] for i in kernel_group.layer_indices
-                        ],
-                        engine_kv_format=kernel_group.engine_kv_format,
-                        blocks_in_chunk=chunk_tokens // tokens_per_block,
-                        blocks_per_window=window_tokens // tokens_per_block,
-                        layout_desc=MemoryLayoutDesc(
-                            shapes=[group_shape], dtypes=[kernel_group.dtype]
-                        ),
-                        window_chunks=window_chunks,
-                    )
-                )
+            chunk_tokens = groups.chunk_tokens
+            group_layouts = groups.layouts
+            group_states = groups.states
             # Group 0's layout doubles as the legacy top-level layout so
             # single-group readers of the payload keep working.
             layout_desc = group_states[0].layout_desc
-            num_physical_slots = chunk_tokens
+            num_physical_slots = groups.chunk_tokens
         else:
             if lmcache_chunk_tokens is None:
                 chunk_tokens = blocks_in_chunk * block_size
@@ -1749,4 +1819,20 @@ def create_transfer_context(
         return _build_lmcache_driven_context(
             device_type, instance_id, req_client, fd_channel_path
         )
+    # A device plugin can supply its own engine-driven context.
+    device_spec = get_device_spec(device_type)
+    plugin_cls = device_spec.transfer_context_cls if device_spec is not None else None
+    if plugin_cls is not None:
+        is_context = isinstance(plugin_cls, type) and issubclass(
+            plugin_cls, TransferContext
+        )
+        if not is_context:
+            raise TypeError(
+                f"transfer_context_cls of the {device_type!r} device plugin is "
+                f"{plugin_cls!r}, which is not a TransferContext subclass."
+            )
+        logger.info(
+            "Using transfer context %s of the device plugin", plugin_cls.__name__
+        )
+        return plugin_cls(instance_id, req_client)
     return _build_engine_driven_context(instance_id, req_client)

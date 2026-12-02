@@ -17,6 +17,7 @@ from lmcache.v1.common.kv_format.detection import (
 )
 from lmcache.v1.common.kv_format.specs import (
     KVFormatSpec,
+    PagedBlockAddressing,
     concrete_shape,
     describe_shape,
     get_spec,
@@ -25,6 +26,7 @@ from lmcache.v1.common.kv_format.specs import (
 
 __all__ = [
     "KVFormatSpec",
+    "PagedBlockAddressing",
     "concrete_shape",
     "describe_shape",
     "detect_format",

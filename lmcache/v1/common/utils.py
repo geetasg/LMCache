@@ -18,6 +18,7 @@ import torch
 # First Party
 from lmcache.v1.common.custom_types import EngineType
 from lmcache.v1.common.kv_format import (
+    PagedBlockAddressing,
     concrete_shape,
     describe_shape,
     detect_format,
@@ -421,6 +422,18 @@ def get_dtype(
 ) -> torch.dtype:
     """Return the dtype for a layer (defaults to layer 0)."""
     return get_spec(kv_caches, engine_kv_format).dtype(layer_idx)
+
+
+def get_block_addressing(
+    kv_caches: DiscoverableKVCache,
+    engine_kv_format: "lmcache_native.EngineKVFormat",
+    layer_idx: int,
+) -> PagedBlockAddressing:
+    """Return the byte addressing of the paged blocks of one layer.
+
+    See :meth:`KVFormatSpec.block_addressing`.
+    """
+    return get_spec(kv_caches, engine_kv_format).block_addressing(layer_idx)
 
 
 def get_group_data_ptrs(

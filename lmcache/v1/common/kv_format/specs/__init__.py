@@ -8,6 +8,7 @@ the per-format implementations, and ``registry.py`` is the format -> spec table.
 # First Party
 from lmcache.v1.common.kv_format.specs.base import (
     KVFormatSpec,
+    PagedBlockAddressing,
     concrete_shape,
     describe_shape,
 )
@@ -15,6 +16,7 @@ from lmcache.v1.common.kv_format.specs.registry import get_spec, get_spec_class
 
 __all__ = [
     "KVFormatSpec",
+    "PagedBlockAddressing",
     "concrete_shape",
     "describe_shape",
     "get_spec",

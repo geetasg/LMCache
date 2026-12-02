@@ -34,6 +34,9 @@ message RegisterKvCacheEngineDrivenContextRequest {
   int64 chunk_size = 11;
   int64 num_physical_slots = 9;
   repeated GroupLayout group_layouts = 10;
+  // Data of the worker for the configured server-side transfer strategy.
+  // LMCache does not read it.
+  bytes transfer_info = 12;
 }
 
 message RegisterKvCacheEngineDrivenContextResponse {

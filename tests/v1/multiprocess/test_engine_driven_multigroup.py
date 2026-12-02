@@ -251,14 +251,14 @@ def _fanout_ctx(monkeypatch) -> tuple[EngineDrivenTransferContext, list[dict]]:
     """Worker context with two registered groups and a capturing gather."""
     ctx = EngineDrivenTransferContext(1, MagicMock())
     ctx._group_states = [
-        worker_transfer._GroupState(
+        worker_transfer.GroupState(
             layer_names=["layer_0", "layer_1"],
             engine_kv_format=MagicMock(),
             blocks_in_chunk=2,
             blocks_per_window=1,  # sliding-window group: keeps 1 of 2 blocks/chunk
             layout_desc=MagicMock(),
         ),
-        worker_transfer._GroupState(
+        worker_transfer.GroupState(
             layer_names=["layer_2"],
             engine_kv_format=MagicMock(),
             blocks_in_chunk=1,

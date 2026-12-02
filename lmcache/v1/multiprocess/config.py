@@ -120,6 +120,11 @@ class MPServerConfig:
     host IPC namespace or /dev/shm); see lmcache.v1.platform.ipc_policy.
     Must match the engine workers' ``lmcache.mp.isolated_ipc`` setting."""
 
+    engine_driven_strategy: str = ""
+    """Server-side engine-driven transfer strategy, as 'module:Class'. The
+    class is a TransferStrategy subclass, constructed with the storage
+    manager. "" (default): the built-in SHM or inline strategy."""
+
     runtime_plugin_config: "RuntimePluginConfig" = field(
         default_factory=lambda: RuntimePluginConfig()
     )
@@ -541,6 +546,14 @@ def add_mp_server_args(
         "lmcache.mp.isolated_ipc setting. (Default is False)",
     )
     mp_group.add_argument(
+        "--engine-driven-strategy",
+        type=str,
+        default="",
+        help="Server-side engine-driven transfer strategy, as 'module:Class' "
+        "(a TransferStrategy subclass). Default: the built-in SHM or inline "
+        "strategy.",
+    )
+    mp_group.add_argument(
         "--runtime-plugin-locations",
         type=str,
         nargs="*",
@@ -721,6 +734,7 @@ def parse_args_to_mp_server_config(
         enable_blend_reorder=args.enable_blend_reorder,
         supported_transfer_mode=args.supported_transfer_mode,
         isolated_ipc=args.isolated_ipc,
+        engine_driven_strategy=args.engine_driven_strategy,
         runtime_plugin_config=RuntimePluginConfig(
             locations=(args.runtime_plugin_locations or []),
             extra_config=plugin_extra,

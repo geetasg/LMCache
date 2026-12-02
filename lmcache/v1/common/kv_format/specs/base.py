@@ -17,6 +17,8 @@ engine identity lives only in detection. The format -> spec table is in
 # Standard
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import dataclass
+from math import prod
 from typing import ClassVar
 
 # Third Party
@@ -91,6 +93,38 @@ def concrete_shape(
         fmt,
         lambda t: _LABELS[t] if t in ("ONE", "TWO", "NP") else str(size(_LABELS[t])),
     )
+
+
+@dataclass(frozen=True)
+class PagedBlockAddressing:
+    """The byte addressing of the paged blocks of one layer.
+
+    Block ``b`` of plane ``p`` (K or V, or the one latent plane) starts at
+    ``plane_bases[p] + b * block_stride`` and is ``block_bytes`` long. The
+    bytes of one block of one plane are contiguous in memory.
+
+    Attributes:
+        plane_bases: The device address of block 0 of each plane, in plane
+            order (K, then V).
+        block_stride: The distance in bytes between two consecutive blocks.
+        block_bytes: The size in bytes of one block of one plane.
+        num_blocks: The number of paged blocks.
+    """
+
+    plane_bases: tuple[int, ...]
+    block_stride: int
+    block_bytes: int
+    num_blocks: int
+
+    def block_address(self, plane: int, block: int) -> int:
+        """Return the device address of block ``block`` of plane ``plane``.
+
+        Raises:
+            IndexError: If ``plane`` or ``block`` is out of range.
+        """
+        if not 0 <= block < self.num_blocks:
+            raise IndexError(f"block {block} is not in [0, {self.num_blocks})")
+        return self.plane_bases[plane] + block * self.block_stride
 
 
 class KVFormatSpec(ABC):
@@ -355,8 +389,69 @@ class KVFormatSpec(ABC):
         layers itself, so ``layer_indices`` is ignored.
         """
 
+    def block_addressing(self, layer_idx: int) -> PagedBlockAddressing:
+        """Return the byte addressing of the paged blocks of one layer.
+
+        A device-side mover (a direct-transfer) uses it to move
+        whole blocks with no copy kernel. It reads the strides of the layer
+        tensor, so dim-0 padding is honored.
+
+        Args:
+            layer_idx: The index of the layer in the normalized ``kv_caches``.
+
+        Returns:
+            The addressing of the blocks of the layer.
+
+        Raises:
+            ValueError: If the format does not have one paged tensor per layer
+                (cross-layer, K/V-list and tuple formats), folds blocks and
+                tokens into one axis, or if one block of one plane is not
+                contiguous in memory.
+        """
+        if not self.is_layer_list or self.is_kv_second_tuple or self.is_pbs_fused:
+            raise ValueError(
+                f"{self.engine_kv_format!r} has no per-layer block addressing"
+            )
+        layer = self.kv_caches[layer_idx]
+        if not isinstance(layer, torch.Tensor):
+            raise ValueError(f"layer {layer_idx} is not one paged tensor")
+        if self.kv_size() == 1:
+            planes = [layer]
+        elif self.is_two_major:
+            planes = [layer[0], layer[1]]
+        else:
+            planes = [layer[:, 0], layer[:, 1]]
+        return _addressing_of_planes(planes, self.engine_kv_format, layer_idx)
+
     def concrete_shape_str(self) -> str:
         """``describe_shape`` with real dims, e.g. ``80 x [2, 2048, 128, 8, 128]``."""
         return concrete_shape(
             self.engine_kv_format, lambda label: getattr(self, _ACCESSORS[label])()
         )
+
+
+def _addressing_of_planes(
+    planes: list[torch.Tensor],
+    engine_kv_format: "lmcache_native.EngineKVFormat",
+    layer_idx: int,
+) -> PagedBlockAddressing:
+    """Return the addressing of planes whose dim 0 is the block axis.
+
+    Raises:
+        ValueError: If the planes have different block strides, or one block
+            of a plane is not contiguous in memory.
+    """
+    elem = planes[0].element_size()
+    stride = planes[0].stride(0)
+    for plane in planes:
+        if plane.stride(0) != stride or not plane[0].is_contiguous():
+            raise ValueError(
+                f"layer {layer_idx} of {engine_kv_format!r}: one block of one "
+                "plane is not contiguous, or the planes have different strides"
+            )
+    return PagedBlockAddressing(
+        plane_bases=tuple(plane.data_ptr() for plane in planes),
+        block_stride=stride * elem,
+        block_bytes=prod(planes[0].shape[1:]) * elem,
+        num_blocks=planes[0].shape[0],
+    )

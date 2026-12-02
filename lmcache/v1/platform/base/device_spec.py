@@ -38,6 +38,7 @@ from lmcache.v1.platform.transfer_mode import MPTransferMode
 
 if TYPE_CHECKING:
     # First Party
+    from lmcache.v1.client.worker_transfer import TransferContext
     from lmcache.v1.platform.base.cache_context import BaseCacheContext
     from lmcache.v1.platform.base.device_ops import DeviceOps
     from lmcache.v1.platform.base.event_ipc import EventIPCBackend
@@ -245,6 +246,19 @@ class DeviceSpec:
         The wrapper class is expected to expose a ``wrap(tensor)``
         classmethod that returns a serializable
         :class:`DeviceIPCWrapper` instance ready for the wire.
+        """
+        return None
+
+    @property
+    def transfer_context_cls(self) -> "type[TransferContext] | None":
+        """Worker-side :class:`TransferContext` subclass that moves KV data
+        for this device in engine-driven mode, or ``None`` to use the
+        built-in engine-driven contexts (SHM or inline).
+
+        ``create_transfer_context`` instantiates it as
+        ``cls(instance_id, req_client)`` for the ``engine_driven`` mode, and for
+        the ``auto`` mode when the device declares ``engine_driven``. Use a lazy
+        import inside the property body.
         """
         return None
 

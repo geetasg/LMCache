@@ -43,7 +43,9 @@ from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from .server_transfer import (
     TransferKey,
     TransferStrategy,
+    TransferStrategyFactory,
     create_transfer_strategy,
+    load_transfer_strategy_cls,
 )
 
 logger = init_logger(__name__)
@@ -96,14 +98,30 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         mode = build_ctx.mp_config.supported_transfer_mode
         if mode == "lmcache_driven":
             return None
-        module = cls(build_ctx.engine_context)
+        module = cls(
+            build_ctx.engine_context,
+            strategy=build_ctx.mp_config.engine_driven_strategy,
+        )
         build_ctx.registration_targets["register_kv_cache_engine_driven_context"] = (
             module
         )
         return module
 
-    def __init__(self, ctx: MPCacheServerContext) -> None:
+    def __init__(self, ctx: MPCacheServerContext, strategy: str = "") -> None:
+        """
+        Args:
+            ctx: The shared engine context.
+            strategy: The server-side transfer strategy, as ``'module:Class'``
+                (``--engine-driven-strategy``). ``""``: the built-in SHM or
+                inline strategy.
+
+        Raises:
+            ValueError: If ``strategy`` cannot be loaded.
+        """
         self._ctx = ctx
+        self._strategy_cls: TransferStrategyFactory | None = (
+            load_transfer_strategy_cls(strategy) if strategy else None
+        )
         self._engine_driven_contexts: dict[int, EngineDrivenContextEntry] = {}
         self._strategies: dict[int, TransferStrategy] = {}
         # Guards _engine_driven_contexts and _strategies together (the reaper
@@ -168,10 +186,13 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         self._observation_cleanup.stop()
         with self._lock:
             self._engine_driven_contexts.clear()
+            strategies = list(self._strategies.values())
             self._strategies.clear()
             pending = list(self._pending_transfers.values())
             self._pending_transfers.clear()
             self._unread_retrieve_pages.clear()
+        for strategy in strategies:
+            _close_strategy(strategy)
         for event, _ in pending:
             self._publish_transfer_end(event, False)
 
@@ -227,10 +248,15 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     else registration_grace_s
                 )
             ]
+            reaped_strategies: list[TransferStrategy] = []
             for iid in stale_ids:
                 entry = self._engine_driven_contexts.pop(iid)
-                self._strategies.pop(iid, None)
+                strategy = self._strategies.pop(iid, None)
+                if strategy is not None:
+                    reaped_strategies.append(strategy)
                 reaped.append((iid, entry))
+        for strategy in reaped_strategies:
+            _close_strategy(strategy)
         for iid, entry in reaped:
             self._release_entry(iid, entry)
             logger.warning(
@@ -476,15 +502,10 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             last_seen=now,
             has_liveness_signal=False,
         )
-        strategy: TransferStrategy = create_transfer_strategy(
-            self._ctx.storage_manager,
-            read_owner_resolver=self._ctx.get_read_owners,
-            shm_name=shm_name,
-            pool_size=pool_size,
-            pending_writes=self._pending_shm_writes,
-            pending_reads=self._pending_shm_reads,
-            pending_lock=self._pending_shm_lock,
-            transfer_key_factory=self._make_transfer_key,
+        strategy: TransferStrategy = (
+            self._strategy_cls(self._ctx.storage_manager, payload)
+            if self._strategy_cls is not None
+            else self._create_builtin_strategy(shm_name, pool_size)
         )
         if group_layouts:
             # The lookup/prefetch path fans its object-group lookups out over
@@ -540,6 +561,21 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             null_block_id=self._ctx.null_block_id,
         )
 
+    def _create_builtin_strategy(
+        self, shm_name: str, pool_size: int
+    ) -> TransferStrategy:
+        """Create the built-in SHM or inline strategy of one instance."""
+        return create_transfer_strategy(
+            self._ctx.storage_manager,
+            read_owner_resolver=self._ctx.get_read_owners,
+            shm_name=shm_name,
+            pool_size=pool_size,
+            pending_writes=self._pending_shm_writes,
+            pending_reads=self._pending_shm_reads,
+            pending_lock=self._pending_shm_lock,
+            transfer_key_factory=self._make_transfer_key,
+        )
+
     @request_handler(operation="unregister_kv_cache_engine_driven_context")
     def unregister_kv_cache(self, instance_id: int) -> None:
         """Unregister a non-GPU KV cache context for the given instance ID.
@@ -547,10 +583,13 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         Args:
             instance_id: The worker instance identifier.
         """
+        strategy = None
         with self._lock:
             entry = self._engine_driven_contexts.pop(instance_id, None)
             if entry is not None:
-                self._strategies.pop(instance_id, None)
+                strategy = self._strategies.pop(instance_id, None)
+        if strategy is not None:
+            _close_strategy(strategy)
         if entry is None:
             logger.warning(
                 "No registered non-GPU context found for instance ID %d",
@@ -1080,3 +1119,11 @@ class EngineDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             )
             self._publish_transfer_end(event, False)
         return ThreadRunSummary(success=True, message=f"expired={len(pending)}")
+
+
+def _close_strategy(strategy: TransferStrategy) -> None:
+    """Close the strategy of an instance that left. A failure is logged."""
+    try:
+        strategy.close()
+    except Exception:
+        logger.exception("Closing transfer strategy %s failed", type(strategy).__name__)

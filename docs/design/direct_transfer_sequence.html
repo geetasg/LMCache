@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Direct-transfer sequence (LMCache MP mode)</title>
+<style>
+  body { font: 15px/1.5 -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; color: #1d1d1f; max-width: 1280px; margin: 32px auto; padding: 0 24px; }
+  h1 { font-size: 26px; margin-bottom: 4px; }
+  h2 { font-size: 19px; margin-top: 34px; border-bottom: 1px solid #ddd; padding-bottom: 4px; }
+  .sub { color: #555; margin-top: 0; }
+  code { font: 13px Menlo, Consolas, monospace; background: #f4f5f7; padding: 1px 4px; border-radius: 3px; }
+  svg { margin: 10px 0; }
+  .key { display: flex; gap: 22px; margin: 6px 0 0; color: #444; font-size: 13px; }
+  .key span::before { content: ""; display: inline-block; width: 26px; height: 0; margin-right: 6px; vertical-align: middle; border-top: 2px solid #444; }
+  .key .r::before { border-top: 2px dashed #444; }
+  .key .d::before { border-top: 4px solid #c2410c; }
+</style>
+</head>
+<body>
+<h1>Direct-transfer: store and retrieve, in LMCache MP mode</h1>
+<p class="sub">In MP (multiprocess) mode the LMCache server is its own process. Each vLLM worker process talks to it through <code>RequestClient</code>. The control plane (blue) decides where the bytes go. The data plane (orange) moves them straight between the worker process and the L2 backend, and does not pass through the LMCache server.</p>
+<div class="key"><span>control-plane call</span><span class="r">return</span><span class="d">direct-transfer</span></div>
+
+<h2>Store</h2>
+<svg viewBox="0 0 1280 950" width="100%" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="12">
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#444"/></marker>
+<marker id="d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="3" markerHeight="3" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#c2410c"/></marker>
+</defs>
+<rect x="20" y="6" width="480" height="938" rx="12" fill="#f7f9fc" stroke="#9aa5b8" stroke-width="1.4"/>
+<text x="260.0" y="26" text-anchor="middle" font-weight="600" fill="#334" font-size="13">vLLM worker process (one for each rank)</text>
+<rect x="530" y="6" width="470" height="938" rx="12" fill="#f4f8f4" stroke="#7ba37b" stroke-width="1.4"/>
+<text x="765.0" y="26" text-anchor="middle" font-weight="600" fill="#2f5d2f" font-size="13">LMCache server process (MP mode)</text>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="515.0" y="26" text-anchor="middle" font-size="11" fill="#666">MP transport</text>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="515.0" y="40" text-anchor="middle" font-size="11" fill="#666">(RequestClient)</text>
+<text x="1140" y="26" text-anchor="middle" font-weight="600" fill="#8a3a0c" font-size="13">backend</text>
+<circle cx="140" cy="68" r="9" fill="#fff" stroke="#334" stroke-width="1.6"/>
+<path d="M140,77 L140,100 M126,86 L154,86 M140,100 L129,116 M140,100 L151,116" stroke="#334" stroke-width="1.6" fill="none"/>
+<text x="162" y="84" font-weight="600" font-size="13">vLLM</text>
+<text x="162" y="100" font-size="11" fill="#555">LMCacheMPConnector</text><text x="162" y="113" font-size="11" fill="#555">(worker role)</text>
+<line x1="140" y1="120" x2="140" y2="942" stroke="#bbb" stroke-dasharray="4,4"/>
+<rect x="295" y="54" width="190" height="62" rx="8" fill="#e8f0fe" stroke="#3b6fd4" stroke-width="1.6"/>
+<text x="390" y="80" text-anchor="middle" font-weight="600" font-size="13">Worker</text>
+<text x="390" y="100" text-anchor="middle" font-size="11.5" fill="#555">TransferContext</text>
+<line x1="390" y1="116" x2="390" y2="942" stroke="#bbb" stroke-dasharray="4,4"/>
+<rect x="545" y="54" width="190" height="62" rx="8" fill="#fff" stroke="#9aa5b8" stroke-width="1.6"/>
+<text x="640" y="80" text-anchor="middle" font-weight="600" font-size="13">LMCache server</text>
+<text x="640" y="100" text-anchor="middle" font-size="11.5" fill="#555">EngineDrivenTransferModule</text>
+<line x1="640" y1="116" x2="640" y2="942" stroke="#bbb" stroke-dasharray="4,4"/>
+<rect x="795" y="54" width="190" height="62" rx="8" fill="#e8f0fe" stroke="#3b6fd4" stroke-width="1.6"/>
+<text x="890" y="80" text-anchor="middle" font-weight="600" font-size="13">Strategy</text>
+<text x="890" y="100" text-anchor="middle" font-size="11.5" fill="#555">TransferStrategy</text>
+<line x1="890" y1="116" x2="890" y2="942" stroke="#bbb" stroke-dasharray="4,4"/>
+<rect x="1045" y="54" width="190" height="62" rx="8" fill="#fdf1ea" stroke="#c2410c" stroke-width="1.6"/>
+<text x="1140" y="80" text-anchor="middle" font-weight="600" font-size="13">L2 backend</text>
+<text x="1140" y="100" text-anchor="middle" font-size="11.5" fill="#555">ExampleL2Backend</text>
+<line x1="1140" y1="116" x2="1140" y2="942" stroke="#bbb" stroke-dasharray="4,4"/>
+<line x1="144" y1="190" x2="386" y2="190" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="150" y="181" text-anchor="start" fill="#222">1. wait_for_save() → submit_store(request_id, key, kv_caches, block_ids, event, blocks_in_chunk)</text>
+<line x1="394" y1="240" x2="636" y2="240" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="515.0" y="231" text-anchor="middle" fill="#222">2. RequestClient.prepare_store(key, instance_id, skipped_chunks)</text>
+<line x1="644" y1="290" x2="886" y2="290" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="765.0" y="281" text-anchor="middle" fill="#222">3. TransferStrategy.prepare_store(key, instance_id, context, resolve_obj_keys, group_keys, skipped_chunks)</text>
+<line x1="894" y1="340" x2="1136" y2="340" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="1015.0" y="331" text-anchor="middle" fill="#222">4. ExampleL2Backend.reserve(keys): one chunk key for each chunk, one call for each group</text>
+<line x1="1136" y1="390" x2="894" y2="390" stroke="#444" stroke-width="1.4" stroke-dasharray="6,4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="1015.0" y="381" text-anchor="middle" fill="#222">5. a location for each new chunk; none for a chunk that is already stored or in flight</text>
+<line x1="886" y1="440" x2="644" y2="440" stroke="#444" stroke-width="1.4" stroke-dasharray="6,4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="765.0" y="431" text-anchor="middle" fill="#222">6. PrepareStoreResponse(context={locations})</text>
+<line x1="636" y1="490" x2="394" y2="490" stroke="#444" stroke-width="1.4" stroke-dasharray="6,4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="515.0" y="481" text-anchor="middle" fill="#222">7. PrepareStoreResponse(context={locations})</text>
+<line x1="394" y1="540" x2="1136" y2="540" stroke="#c2410c" stroke-width="4" marker-end="url(#d)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="765.0" y="531" text-anchor="middle" fill="#c2410c" font-weight="600">8. direct-transfer (defined by the plugin): write each chunk to its location</text>
+<rect x="350" y="574" width="830" height="28" rx="6" fill="#fffbe6" stroke="#e0c75a"/>
+<text x="765.0" y="593" text-anchor="middle" fill="#6b5b00">no control-plane call during the writes</text>
+<line x1="394" y1="640" x2="636" y2="640" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="515.0" y="631" text-anchor="middle" fill="#222">9. RequestClient.commit_store(key, instance_id, data = status, chunk_start, chunk_count)</text>
+<line x1="644" y1="690" x2="886" y2="690" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="765.0" y="681" text-anchor="middle" fill="#222">10. TransferStrategy.commit_store(key, instance_id, cpu_data, context, resolve_obj_keys, group_keys, chunk_range)</text>
+<line x1="894" y1="740" x2="1136" y2="740" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="1015.0" y="731" text-anchor="middle" fill="#222">11. ExampleL2Backend.commit(keys), or release(keys) after a failed write: chunk keys</text>
+<line x1="886" y1="790" x2="644" y2="790" stroke="#444" stroke-width="1.4" stroke-dasharray="6,4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="765.0" y="781" text-anchor="middle" fill="#222">12. bool</text>
+<line x1="636" y1="840" x2="394" y2="840" stroke="#444" stroke-width="1.4" stroke-dasharray="6,4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="515.0" y="831" text-anchor="middle" fill="#222">13. bool</text>
+<line x1="386" y1="890" x2="144" y2="890" stroke="#444" stroke-width="1.4" stroke-dasharray="6,4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="265.0" y="881" text-anchor="middle" fill="#222">14. the MessagingFuture of submit_store resolves</text>
+</svg>
+<p>One <code>prepare_store</code> and one <code>commit_store</code> cover the whole request: every chunk of every group. The backend reserves each group in one call, and commits all keys in one call. A reserved key is not visible to a lookup until the commit.</p>
+
+<h2>Retrieve</h2>
+<svg viewBox="0 0 1280 950" width="100%" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="12">
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#444"/></marker>
+<marker id="d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="3" markerHeight="3" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#c2410c"/></marker>
+</defs>
+<rect x="20" y="6" width="480" height="938" rx="12" fill="#f7f9fc" stroke="#9aa5b8" stroke-width="1.4"/>
+<text x="260.0" y="26" text-anchor="middle" font-weight="600" fill="#334" font-size="13">vLLM worker process (one for each rank)</text>
+<rect x="530" y="6" width="470" height="938" rx="12" fill="#f4f8f4" stroke="#7ba37b" stroke-width="1.4"/>
+<text x="765.0" y="26" text-anchor="middle" font-weight="600" fill="#2f5d2f" font-size="13">LMCache server process (MP mode)</text>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="515.0" y="26" text-anchor="middle" font-size="11" fill="#666">MP transport</text>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="515.0" y="40" text-anchor="middle" font-size="11" fill="#666">(RequestClient)</text>
+<text x="1140" y="26" text-anchor="middle" font-weight="600" fill="#8a3a0c" font-size="13">backend</text>
+<circle cx="140" cy="68" r="9" fill="#fff" stroke="#334" stroke-width="1.6"/>
+<path d="M140,77 L140,100 M126,86 L154,86 M140,100 L129,116 M140,100 L151,116" stroke="#334" stroke-width="1.6" fill="none"/>
+<text x="162" y="84" font-weight="600" font-size="13">vLLM</text>
+<text x="162" y="100" font-size="11" fill="#555">LMCacheMPConnector</text><text x="162" y="113" font-size="11" fill="#555">(worker role)</text>
+<line x1="140" y1="120" x2="140" y2="942" stroke="#bbb" stroke-dasharray="4,4"/>
+<rect x="295" y="54" width="190" height="62" rx="8" fill="#e8f0fe" stroke="#3b6fd4" stroke-width="1.6"/>
+<text x="390" y="80" text-anchor="middle" font-weight="600" font-size="13">Worker</text>
+<text x="390" y="100" text-anchor="middle" font-size="11.5" fill="#555">TransferContext</text>
+<line x1="390" y1="116" x2="390" y2="942" stroke="#bbb" stroke-dasharray="4,4"/>
+<rect x="545" y="54" width="190" height="62" rx="8" fill="#fff" stroke="#9aa5b8" stroke-width="1.6"/>
+<text x="640" y="80" text-anchor="middle" font-weight="600" font-size="13">LMCache server</text>
+<text x="640" y="100" text-anchor="middle" font-size="11.5" fill="#555">EngineDrivenTransferModule</text>
+<line x1="640" y1="116" x2="640" y2="942" stroke="#bbb" stroke-dasharray="4,4"/>
+<rect x="795" y="54" width="190" height="62" rx="8" fill="#e8f0fe" stroke="#3b6fd4" stroke-width="1.6"/>
+<text x="890" y="80" text-anchor="middle" font-weight="600" font-size="13">Strategy</text>
+<text x="890" y="100" text-anchor="middle" font-size="11.5" fill="#555">TransferStrategy</text>
+<line x1="890" y1="116" x2="890" y2="942" stroke="#bbb" stroke-dasharray="4,4"/>
+<rect x="1045" y="54" width="190" height="62" rx="8" fill="#fdf1ea" stroke="#c2410c" stroke-width="1.6"/>
+<text x="1140" y="80" text-anchor="middle" font-weight="600" font-size="13">L2 backend</text>
+<text x="1140" y="100" text-anchor="middle" font-size="11.5" fill="#555">ExampleL2Backend</text>
+<line x1="1140" y1="116" x2="1140" y2="942" stroke="#bbb" stroke-dasharray="4,4"/>
+<line x1="144" y1="190" x2="386" y2="190" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="150" y="181" text-anchor="start" fill="#222">1. start_load_kv() → submit_retrieve(request_id, key, kv_caches, block_ids, event, blocks_in_chunk, skip_first_n_tokens)</text>
+<line x1="394" y1="240" x2="636" y2="240" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="515.0" y="231" text-anchor="middle" fill="#222">2. RequestClient.prepare_retrieve(key, instance_id, chunk_start, chunk_count)</text>
+<line x1="644" y1="290" x2="886" y2="290" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="765.0" y="281" text-anchor="middle" fill="#222">3. TransferStrategy.prepare_retrieve(key, instance_id, resolve_obj_keys, group_keys, group_first_chunk)</text>
+<line x1="894" y1="340" x2="1136" y2="340" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="1015.0" y="331" text-anchor="middle" fill="#222">4. ExampleL2Backend.lock(keys): one chunk key for each chunk, all or none</text>
+<line x1="1136" y1="390" x2="894" y2="390" stroke="#444" stroke-width="1.4" stroke-dasharray="6,4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="1015.0" y="381" text-anchor="middle" fill="#222">5. the location of each chunk, or a miss if any chunk is missing</text>
+<line x1="886" y1="440" x2="644" y2="440" stroke="#444" stroke-width="1.4" stroke-dasharray="6,4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="765.0" y="431" text-anchor="middle" fill="#222">6. PrepareRetrieveResponse(success, context={locations})</text>
+<line x1="636" y1="490" x2="394" y2="490" stroke="#444" stroke-width="1.4" stroke-dasharray="6,4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="515.0" y="481" text-anchor="middle" fill="#222">7. PrepareRetrieveResponse(success, context={locations})</text>
+<line x1="394" y1="540" x2="1136" y2="540" stroke="#c2410c" stroke-width="4" marker-end="url(#d)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="765.0" y="531" text-anchor="middle" fill="#c2410c" font-weight="600">8. direct-transfer (defined by the plugin): read each location into the blocks</text>
+<rect x="350" y="574" width="830" height="28" rx="6" fill="#fffbe6" stroke="#e0c75a"/>
+<text x="765.0" y="593" text-anchor="middle" fill="#6b5b00">no control-plane call during the reads</text>
+<line x1="394" y1="640" x2="636" y2="640" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="515.0" y="631" text-anchor="middle" fill="#222">9. RequestClient.commit_retrieve(key, instance_id, failed)</text>
+<line x1="644" y1="690" x2="886" y2="690" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="765.0" y="681" text-anchor="middle" fill="#222">10. TransferStrategy.commit_retrieve(key, instance_id)</text>
+<line x1="894" y1="740" x2="1136" y2="740" stroke="#444" stroke-width="1.4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="1015.0" y="731" text-anchor="middle" fill="#222">11. ExampleL2Backend.unlock(keys): chunk keys</text>
+<line x1="886" y1="790" x2="644" y2="790" stroke="#444" stroke-width="1.4" stroke-dasharray="6,4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="765.0" y="781" text-anchor="middle" fill="#222">12. bool</text>
+<line x1="636" y1="840" x2="394" y2="840" stroke="#444" stroke-width="1.4" stroke-dasharray="6,4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="515.0" y="831" text-anchor="middle" fill="#222">13. bool</text>
+<line x1="386" y1="890" x2="144" y2="890" stroke="#444" stroke-width="1.4" stroke-dasharray="6,4" marker-end="url(#a)"/>
+<text stroke="#fff" stroke-width="4" paint-order="stroke" stroke-linejoin="round" x="265.0" y="881" text-anchor="middle" fill="#222">14. the MessagingFuture of submit_retrieve resolves</text>
+</svg>
+<p>The retrieve is all or nothing. If one chunk is missing, the strategy answers with a miss and vLLM computes the range again. The lock keeps the backend from evicting a chunk while the worker reads it.</p>
+
+</body>
+</html>

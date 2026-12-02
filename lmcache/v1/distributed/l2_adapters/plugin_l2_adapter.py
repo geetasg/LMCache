@@ -13,6 +13,7 @@ import importlib
 
 if TYPE_CHECKING:
     # First Party
+    from lmcache.v1.distributed.api import MemoryTags
     from lmcache.v1.distributed.internal_api import (
         L1MemoryDesc,
     )
@@ -89,6 +90,35 @@ class PluginL2AdapterConfig(L2AdapterConfigBase):
             config_class_name=config_class_name,
         )
 
+    def get_wanted_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
+        """Return the L1 memory tags of the plugin's own config class.
+
+        A plugin adapter with a config class (for example a borrowing adapter
+        that wants a shadow L1) declares its tags there, as a built-in adapter
+        does. Without a config class, the tags of the base class apply.
+        """
+        plugin_config = self.build_plugin_config()
+        if plugin_config is None:
+            return super().get_wanted_l1_memory_tags()
+        return plugin_config.get_wanted_l1_memory_tags()
+
+    def build_plugin_config(self) -> L2AdapterConfigBase | None:
+        """Return the plugin's config, built from ``adapter_params``.
+
+        Returns:
+            The config instance, or ``None`` when the plugin module has no
+            config class (raw dict mode).
+
+        Raises:
+            ImportError: If ``module_path`` cannot be imported.
+            AttributeError: If the module has no ``class_name``.
+        """
+        module, adapter_cls = _load_adapter_class(self)
+        cfg_cls = _resolve_config_class(module, self, adapter_cls)
+        if cfg_cls is None:
+            return None
+        return cfg_cls.from_dict(self.adapter_params)
+
     @classmethod
     def help(cls) -> str:
         return (
@@ -129,21 +159,7 @@ def _create_plugin_adapter(
 ) -> _L2AI:
     """Dynamically load and create a plugin L2 adapter."""
     assert isinstance(config, PluginL2AdapterConfig)
-
-    try:
-        module = importlib.import_module(config.module_path)
-    except ImportError as e:
-        raise ImportError(
-            "Could not import module '%s': %s" % (config.module_path, e)
-        ) from e
-
-    try:
-        adapter_cls = getattr(module, config.class_name)
-    except AttributeError as e:
-        raise AttributeError(
-            "Module '%s' has no class '%s': %s"
-            % (config.module_path, config.class_name, e)
-        ) from e
+    module, adapter_cls = _load_adapter_class(config)
 
     if not (isinstance(adapter_cls, type) and issubclass(adapter_cls, _L2AI)):
         raise TypeError(
@@ -174,6 +190,29 @@ def _create_plugin_adapter(
         config.adapter_params,  # type: ignore[arg-type]
         **kwargs,  # type: ignore[call-arg]
     )
+
+
+def _load_adapter_class(config: PluginL2AdapterConfig) -> tuple[object, type]:
+    """Import the plugin module and return it with its adapter class.
+
+    Raises:
+        ImportError: If ``module_path`` cannot be imported.
+        AttributeError: If the module has no ``class_name``.
+    """
+    try:
+        module = importlib.import_module(config.module_path)
+    except ImportError as e:
+        raise ImportError(
+            "Could not import module '%s': %s" % (config.module_path, e)
+        ) from e
+    try:
+        adapter_cls = getattr(module, config.class_name)
+    except AttributeError as e:
+        raise AttributeError(
+            "Module '%s' has no class '%s': %s"
+            % (config.module_path, config.class_name, e)
+        ) from e
+    return module, adapter_cls
 
 
 def _resolve_config_class(

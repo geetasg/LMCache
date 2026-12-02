@@ -4,8 +4,9 @@
 # Standard
 from _thread import LockType
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 import abc
+import importlib
 
 # Third Party
 import torch
@@ -15,6 +16,7 @@ from lmcache.v1.common.custom_types import (
     IPCCacheServerKey,
     PrepareRetrieveResponse,
     PrepareStoreResponse,
+    RegisterEngineDrivenContextPayload,
 )
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.transfer_context import (
@@ -192,6 +194,16 @@ class TransferStrategy(abc.ABC):
         Returns:
             ``True`` when retrieve finalization succeeds.
         """
+
+    def close(self) -> None:
+        """Release the state of the instance of this strategy.
+
+        The engine-driven module calls it once, when the instance unregisters
+        or is reaped, or when the server stops. A strategy that holds state
+        for an operation in flight (for example, reserved locations or read
+        leases) releases it here. The default has no effect.
+        """
+        return None
 
 
 class InlineTransferStrategy(TransferStrategy):
@@ -726,3 +738,44 @@ class ShmTransferStrategy(TransferStrategy):
         if prefetched_keys:
             self._storage_manager.finish_read_prefetched(prefetched_keys)
         return True
+
+
+# The constructor of a configured strategy: ``cls(storage_manager, registration)``.
+TransferStrategyFactory = Callable[
+    ["StorageManager", RegisterEngineDrivenContextPayload], TransferStrategy
+]
+
+
+def load_transfer_strategy_cls(spec: str) -> TransferStrategyFactory:
+    """Import a server-side transfer strategy class from ``'module:Class'``.
+
+    The spec comes from the server configuration, not from a worker.
+
+    Args:
+        spec: The module path and the class name, separated by a colon.
+
+    Returns:
+        The class. The server constructs one for each registered instance,
+        with the storage manager and the registration payload of the
+        instance (``cls(storage_manager, registration)``), and calls
+        :meth:`TransferStrategy.close` when the instance leaves.
+
+    Raises:
+        ValueError: If ``spec`` is malformed, cannot be imported, or names a
+            class that is not a :class:`TransferStrategy` subclass.
+    """
+    module_name, sep, class_name = spec.partition(":")
+    if not sep or not module_name or not class_name:
+        raise ValueError(
+            f"Engine-driven strategy {spec!r} is malformed. Use 'module:Class'."
+        )
+    try:
+        cls = getattr(importlib.import_module(module_name), class_name)
+    except (ImportError, AttributeError) as e:
+        raise ValueError(f"Cannot load engine-driven strategy {spec!r}: {e}") from e
+    if not isinstance(cls, type) or not issubclass(cls, TransferStrategy):
+        raise ValueError(
+            f"Engine-driven strategy {spec!r} is not a TransferStrategy subclass."
+        )
+    logger.info("Using engine-driven transfer strategy %s", spec)
+    return cast(TransferStrategyFactory, cls)

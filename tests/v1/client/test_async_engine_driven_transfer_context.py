@@ -545,7 +545,7 @@ def _multigroup_async_context(
     _install_fake_gather(monkeypatch)
     ctx = AsyncEngineDrivenTransferContext(1, MagicMock(), commit_workers=2)
     ctx._group_states = [
-        worker_transfer._GroupState(
+        worker_transfer.GroupState(
             layer_names=[f"layer_{gid}"],
             engine_kv_format=MagicMock(),
             blocks_in_chunk=1,

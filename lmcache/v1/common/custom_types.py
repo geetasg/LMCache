@@ -363,6 +363,11 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
             in protocol group order. Empty means legacy single-group; the
             top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then
             describe the sole group.
+        transfer_info: Data of the worker for a server-side transfer
+            strategy that the server configuration names, for example the
+            addresses of the worker. The worker-side transfer context
+            and that strategy define the encoding; LMCache does not read it.
+            Empty for the built-in strategies.
     """
 
     instance_id: int
@@ -376,6 +381,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     chunk_size: int
     num_physical_slots: int
     group_layouts: list[GroupLayout] = []
+    transfer_info: bytes = b""
 
 
 @dataclass
